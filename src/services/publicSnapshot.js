@@ -2,8 +2,8 @@
 // and suggestions read it directly); the browser only receives the fields it renders, and
 // cluster sources become id references to the items list instead of duplicated objects.
 const ITEM_FIELDS = [
-  'id', 'platform', 'title', 'rank', 'url', 'category', 'tags', 'sourceType',
-  'platformLabel', 'platformGroup', 'platformGroupLabel'
+  'id', 'platform', 'title', 'rank', 'heat', 'url', 'category', 'tags', 'sourceType',
+  'capturedAt', 'platformLabel', 'platformGroup', 'platformGroupLabel'
 ];
 
 function toPublicSnapshot(snapshot) {

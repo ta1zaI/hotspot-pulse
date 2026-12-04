@@ -28,6 +28,7 @@ const {
 } = require('./services/daily');
 const { parseManualLink } = require('./services/linkParser');
 const { toPublicSnapshot } = require('./services/publicSnapshot');
+const { etagMatches } = require('./services/httpCache');
 
 const PORT = Number(process.env.PORT || 4173);
 const HOST = process.env.HOST || '';
@@ -385,7 +386,7 @@ async function serveStatic(requestPath, req, res) {
       ETag: entry.etag,
       Vary: 'Accept-Encoding'
     };
-    if (req.headers['if-none-match'] === entry.etag) {
+    if (etagMatches(req.headers['if-none-match'], entry.etag)) {
       res.writeHead(304, headers);
       return res.end();
     }
@@ -445,7 +446,7 @@ function writeTrends(req, res, cache) {
     ETag: cache.etag,
     Vary: 'Accept-Encoding'
   };
-  if (req.headers['if-none-match'] === cache.etag) {
+  if (etagMatches(req.headers['if-none-match'], cache.etag)) {
     res.writeHead(304, headers);
     return res.end();
   }
@@ -466,9 +467,10 @@ function pickEncoding(req) {
   return '';
 }
 
+// Compressed once per snapshot and cached, so a higher brotli level costs nothing per request.
 function compress(buffer, encoding) {
   return encoding === 'br'
-    ? zlib.brotliCompressSync(buffer, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+    ? zlib.brotliCompressSync(buffer, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } })
     : zlib.gzipSync(buffer, { level: 6 });
 }
 

@@ -273,3 +273,31 @@ test('X reads unquoted Trends24 counts, falls back to GetDayTrends and never pub
   global.fetch = async () => new Response('<html>empty</html>');
   await assert.rejects(fetchXTrends(), /X trend pages unavailable/);
 });
+
+const { etagMatches } = require('../src/services/httpCache');
+
+test('ETags match through proxy re-compression, which rewrites them to weak validators', () => {
+  const strong = '"9oeZtLHYKBHXdD"';
+  assert.equal(etagMatches(strong, strong), true);
+  assert.equal(etagMatches(`W/${strong}`, strong), true);
+  assert.equal(etagMatches(`W/${strong}`, `W/${strong}`), true);
+  assert.equal(etagMatches(`"other", W/${strong}`, strong), true);
+  assert.equal(etagMatches('"other"', strong), false);
+  assert.equal(etagMatches(undefined, strong), false);
+  assert.equal(etagMatches(strong, undefined), false);
+});
+
+test('Public payload still carries heat and capture time, but not the heavy prose fields', () => {
+  const snapshot = {
+    generatedAt: 'x', region: 'global',
+    items: [{ id: 'a', platform: 'weibo', title: 'A', rank: 1, heat: 1187283, url: 'u', category: 'general',
+      tags: ['weibo'], sourceType: 'public-api', capturedAt: '2026-12-04T06:22:50.534Z',
+      summary: 'x'.repeat(4000), sourceMessage: 'y'.repeat(200), region: 'cn' }],
+    clusters: [], connectors: [], platformGroups: [], categories: []
+  };
+  const [item] = toPublicSnapshot(snapshot).items;
+  assert.equal(item.heat, 1187283);
+  assert.equal(item.capturedAt, '2026-12-04T06:22:50.534Z');
+  assert.equal(item.summary, undefined);
+  assert.equal(item.sourceMessage, undefined);
+});
