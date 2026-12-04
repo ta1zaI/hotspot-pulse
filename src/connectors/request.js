@@ -14,12 +14,24 @@ async function requestText(url, { method = 'GET', headers = {}, body } = {}, tim
 
 function checkedResponse(status, text) {
   if (status < 200 || status >= 300) {
-    const error = new Error(`Source request failed (HTTP ${status})`);
+    const code = errorCode(text);
+    const error = new Error(`Source request failed (HTTP ${status}${code ? `, ${code}` : ''})`);
     error.httpStatus = status;
+    error.errorCode = code;
     throw error;
   }
   if (!text.trim()) throw Object.assign(new Error('Source returned an empty response'), { httpStatus: status });
   return text;
+}
+
+// Only machine-readable codes such as "invalid_api_key" are kept; bodies are never echoed.
+function errorCode(text) {
+  try {
+    const code = JSON.parse(text)?.error;
+    return typeof code === 'string' && /^[a-z0-9_.-]{1,64}$/i.test(code) ? code : '';
+  } catch {
+    return '';
+  }
 }
 
 function requestWithCurl(url, { method, headers, body }, timeoutMs) {

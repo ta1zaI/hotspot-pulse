@@ -42,10 +42,8 @@ async function readSnapshot() {
 async function writeSnapshot(snapshot) {
   if (storeAdapter) return storeAdapter.writeJson('trends', snapshot);
 
-  const { fs, path } = localModules();
   const { DATA_FILE } = localPaths();
-  await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
-  await fs.writeFile(DATA_FILE, JSON.stringify(snapshot, null, 2), 'utf8');
+  await writeJsonFile(DATA_FILE, snapshot, { compact: true });
 }
 
 async function readSourceCache() {
@@ -59,7 +57,25 @@ async function writeSourceCache(cache) {
   if (storeAdapter) return storeAdapter.writeJson('source-cache', cache);
 
   const { SOURCE_CACHE_FILE } = localPaths();
-  await writeJsonFile(SOURCE_CACHE_FILE, cache);
+  await writeJsonFile(SOURCE_CACHE_FILE, cache, { compact: true });
+}
+
+// Small named JSON records (e.g. API usage counters) stored as data/<name>.json.
+async function readJson(name, fallback) {
+  if (storeAdapter) return storeAdapter.readJson(name, fallback);
+  const { path } = localModules();
+  return readJsonFile(path.join(process.cwd(), 'data', `${safeName(name)}.json`), fallback);
+}
+
+async function writeJson(name, value) {
+  if (storeAdapter) return storeAdapter.writeJson(name, value);
+  const { path } = localModules();
+  await writeJsonFile(path.join(process.cwd(), 'data', `${safeName(name)}.json`), value);
+}
+
+function safeName(name) {
+  if (!/^[a-z0-9-]+$/.test(name)) throw new Error(`Invalid store name: ${name}`);
+  return name;
 }
 
 async function readJsonFile(filePath, fallback) {
@@ -75,10 +91,19 @@ async function readJsonFile(filePath, fallback) {
   }
 }
 
-async function writeJsonFile(filePath, value) {
+// Write to a temp file and rename, so a restart mid-write never leaves truncated JSON behind.
+// The large machine-only files (trends, source cache) are written without indentation.
+async function writeJsonFile(filePath, value, { compact = false } = {}) {
   const { fs, path } = localModules();
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(value, null, 2), 'utf8');
+  const tempFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tempFile, compact ? JSON.stringify(value) : JSON.stringify(value, null, 2), 'utf8');
+    await fs.rename(tempFile, filePath);
+  } catch (error) {
+    await fs.rm(tempFile, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 async function readDaily() {
@@ -257,6 +282,8 @@ function retentionCutoffDate(retentionDays) {
 
 module.exports = {
   setStoreAdapter,
+  readJson,
+  writeJson,
   readSnapshot,
   readSourceCache,
   writeSnapshot,

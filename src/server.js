@@ -1,5 +1,6 @@
 const http = require('http');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const fs = require('fs/promises');
 const path = require('path');
 const { loadEnv } = require('./services/env');
@@ -26,6 +27,7 @@ const {
   suggestDailyPickIds
 } = require('./services/daily');
 const { parseManualLink } = require('./services/linkParser');
+const { toPublicSnapshot } = require('./services/publicSnapshot');
 
 const PORT = Number(process.env.PORT || 4173);
 const HOST = process.env.HOST || '';
@@ -37,14 +39,17 @@ const ADMIN_COOKIE = 'hp_admin';
 const ADMIN_SESSION_HOURS = 12;
 let refreshPromise = null;
 let refreshState = emptyRefreshState();
+// The public /api/trends body is built once per snapshot, then served from memory.
+let publicTrendsCache = null;
+let snapshotGeneration = 0;
+const staticCache = new Map();
 
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
 
     if (url.pathname === '/api/trends') {
-      const snapshot = (await readSnapshot()) || (await refresh());
-      return sendJson(res, 200, snapshot);
+      return sendPublicTrends(req, res);
     }
 
     if (url.pathname === '/api/refresh-status') {
@@ -56,25 +61,25 @@ const server = http.createServer(async (req, res) => {
       if (waitForFreshSnapshot) {
         const freshSnapshot = await refresh();
         return sendJson(res, 200, {
-          ...freshSnapshot,
+          ...toPublicSnapshot(freshSnapshot),
           refreshStatus: 'completed',
           refreshRequestedAt: new Date().toISOString()
-        });
+        }, req);
       }
 
       const snapshot = await readSnapshot();
       if (snapshot) {
         const status = refreshPromise ? 'already-running' : 'started';
         refreshInBackground();
+        // The browser polls /api/refresh-status and reloads /api/trends, so no snapshot is resent here.
         return sendJson(res, 200, {
-          ...snapshot,
           refreshStatus: status,
           refreshRequestedAt: new Date().toISOString()
         });
       }
 
       const freshSnapshot = await refresh();
-      return sendJson(res, 200, freshSnapshot);
+      return sendJson(res, 200, toPublicSnapshot(freshSnapshot), req);
     }
 
     if (url.pathname === '/api/admin/session') {
@@ -242,7 +247,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    return serveStatic(url.pathname, res);
+    return serveStatic(url.pathname, req, res);
   } catch (error) {
     sendJson(res, error.statusCode || 500, {
       error: error.message || 'Unexpected server error'
@@ -265,6 +270,8 @@ async function refresh() {
 
     refreshPromise = collectTrends({ onProgress: updateRefreshState })
       .then((snapshot) => {
+        snapshotGeneration += 1;
+        publicTrendsCache = null;
         updateRefreshState({
           phase: 'completed',
           completedAt: new Date().toISOString(),
@@ -334,28 +341,62 @@ function refreshInBackground() {
   });
 }
 
-async function serveStatic(requestPath, res) {
+async function readStaticFile(filePath) {
+  const stat = await fs.stat(filePath);
+  if (!stat.isFile()) throw Object.assign(new Error('Not a file'), { code: 'ENOENT' });
+  const cached = staticCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+  const body = await fs.readFile(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml'
+  }[ext] || 'application/octet-stream';
+  const entry = {
+    body,
+    contentType,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    etag: `"${crypto.createHash('sha1').update(body).digest('base64url')}"`,
+    compressible: ext !== '' && contentType !== 'application/octet-stream' && body.length > 1024,
+    encoded: {}
+  };
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+async function serveStatic(requestPath, req, res) {
   const safePath = requestPath === '/' ? '/index.html' : requestPath;
   const filePath = path.normalize(path.join(PUBLIC_DIR, safePath));
 
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
     return sendText(res, 403, 'Forbidden');
   }
 
   try {
-    const file = await fs.readFile(filePath);
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType =
-      {
-        '.html': 'text/html; charset=utf-8',
-        '.css': 'text/css; charset=utf-8',
-        '.js': 'text/javascript; charset=utf-8',
-        '.json': 'application/json; charset=utf-8',
-        '.svg': 'image/svg+xml'
-      }[ext] || 'application/octet-stream';
-
-    res.writeHead(200, { 'Content-Type': contentType });
-    res.end(file);
+    const entry = await readStaticFile(filePath);
+    const headers = {
+      'Content-Type': entry.contentType,
+      // Revalidate cheaply with ETag so a deploy is visible on the next page load.
+      'Cache-Control': 'no-cache',
+      ETag: entry.etag,
+      Vary: 'Accept-Encoding'
+    };
+    if (req.headers['if-none-match'] === entry.etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    const encoding = entry.compressible ? pickEncoding(req) : '';
+    if (!encoding) {
+      res.writeHead(200, headers);
+      return res.end(entry.body);
+    }
+    entry.encoded[encoding] ||= compress(entry.body, encoding);
+    res.writeHead(200, { ...headers, 'Content-Encoding': encoding });
+    res.end(entry.encoded[encoding]);
   } catch (error) {
     if (error.code === 'ENOENT') {
       return sendText(res, 404, 'Not found');
@@ -364,12 +405,71 @@ async function serveStatic(requestPath, res) {
   }
 }
 
-function sendJson(res, status, body) {
-  res.writeHead(status, {
+function sendJson(res, status, body, req = null) {
+  const json = JSON.stringify(body);
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
-  });
-  res.end(JSON.stringify(body));
+  };
+  // Large bodies are compressed here too, so the app stays light without a reverse proxy.
+  const encoding = req && json.length > 8192 ? pickEncoding(req) : '';
+  if (!encoding) {
+    res.writeHead(status, headers);
+    return res.end(json);
+  }
+  res.writeHead(status, { ...headers, 'Content-Encoding': encoding, Vary: 'Accept-Encoding' });
+  res.end(compress(Buffer.from(json), encoding));
+}
+
+async function sendPublicTrends(req, res) {
+  if (!publicTrendsCache) {
+    const generation = snapshotGeneration;
+    const snapshot = (await readSnapshot()) || (await refresh());
+    const body = Buffer.from(JSON.stringify(toPublicSnapshot(snapshot)));
+    const built = {
+      body,
+      etag: `"${crypto.createHash('sha1').update(body).digest('base64url')}"`,
+      encoded: {}
+    };
+    // A refresh that finished meanwhile wins; never store a body older than it.
+    if (generation === snapshotGeneration) publicTrendsCache = built;
+    return writeTrends(req, res, built);
+  }
+  return writeTrends(req, res, publicTrendsCache);
+}
+
+function writeTrends(req, res, cache) {
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    ETag: cache.etag,
+    Vary: 'Accept-Encoding'
+  };
+  if (req.headers['if-none-match'] === cache.etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  const encoding = pickEncoding(req);
+  if (!encoding) {
+    res.writeHead(200, headers);
+    return res.end(cache.body);
+  }
+  cache.encoded[encoding] ||= compress(cache.body, encoding);
+  res.writeHead(200, { ...headers, 'Content-Encoding': encoding });
+  res.end(cache.encoded[encoding]);
+}
+
+function pickEncoding(req) {
+  const accepted = String(req.headers['accept-encoding'] || '');
+  if (/\bbr\b/.test(accepted)) return 'br';
+  if (/\bgzip\b/.test(accepted)) return 'gzip';
+  return '';
+}
+
+function compress(buffer, encoding) {
+  return encoding === 'br'
+    ? zlib.brotliCompressSync(buffer, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+    : zlib.gzipSync(buffer, { level: 6 });
 }
 
 function sendText(res, status, body) {

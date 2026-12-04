@@ -1,23 +1,75 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseRedditRss, fetchRedditTrends } = require('../src/connectors/reddit');
+const { parseRedditHotPosts, fetchRedditTrends } = require('../src/connectors/reddit');
+const { setStoreAdapter } = require('../src/services/store');
+const { resetTrendsApiMemory } = require('../src/connectors/trendsApi');
 const { parseCreativeCenterHashtags, fetchTikTokTrends } = require('../src/connectors/tiktok');
 const { requestJson } = require('../src/connectors/request');
 
-const entry = `<entry><title><![CDATA[A & B]]></title><category term="movies" label="r/movies"/>
-  <link href="https://www.reddit.com/r/movies/comments/abc/title/"/>
-  <content type="html">&lt;a href="https://wrong.example/"&gt;not a post link&lt;/a&gt;</content></entry>`;
-const feed = `<feed xmlns="http://www.w3.org/2005/Atom">${entry}</feed>`;
+// Live shape of a Trends API board: [rank, title] rows inside an optional {statusCode, body} envelope.
+const asOf = new Date(Math.floor(Date.now() / 3600000) * 3600000 - 3600000).toISOString();
+const hotPosts = { type: 'Reddit Hot Posts', as_of_ts: asOf, count: 3, requests_charged: 1,
+  data: [[2, 'Second & more'], [1, 'First post'], [1, 'Duplicate rank'], [0, 'bad'], [3, '  ']] };
 
-test('Reddit reads Atom entries, not links in HTML content; deduplicates and does not invent scores', () => {
-  const items = parseRedditRss(`<feed>${entry}${entry}<entry><title>Invalid</title><link href="javascript:alert(1)"/></entry></feed>`);
-  assert.equal(items.length, 1);
-  assert.equal(items[0].title, 'A & B');
+test('Reddit hot posts keep provider ranks, never invent scores and link to a Reddit search', () => {
+  const items = parseRedditHotPosts({ statusCode: 200, body: JSON.stringify(hotPosts) });
+  assert.deepEqual(items.map((item) => [item.rank, item.title]), [[1, 'First post'], [2, 'Second & more']]);
   assert.equal(items[0].heat, null);
-  assert.equal(items[0].url, 'https://www.reddit.com/r/movies/comments/abc/title/');
-  assert.equal(items[0].sourceType, 'rss');
-  assert.throws(() => parseRedditRss('<html>Blocked</html>'), /no posts/);
-  assert.throws(() => parseRedditRss('<feed><entry>'), /invalid RSS/);
+  assert.equal(items[0].url, 'https://www.reddit.com/search/?q=First%20post');
+  assert.equal(items[0].sourceUpdatedAt, asOf);
+  assert.match(items[0].sourceMessage, /Reddit Hot Posts via Trends API/);
+  const linked = parseRedditHotPosts({ type: 'Reddit Hot Posts', data: [
+    { rank: 1, title: 'Obj', subreddit: 'movies', url: '/r/movies/comments/abc/x/' },
+    { rank: 2, title: 'Evil', url: 'javascript:alert(1)' }
+  ] });
+  assert.equal(linked[0].url, 'https://www.reddit.com/r/movies/comments/abc/x/');
+  assert.match(linked[0].summary, /^r\/movies/);
+  assert.match(linked[1].url, /^https:\/\/www\.reddit\.com\/search/);
+  assert.throws(() => parseRedditHotPosts({ type: 'IMDb MOVIEmeter', data: [[1, 'x']] }), /错误的榜单类型/);
+  assert.throws(() => parseRedditHotPosts({ statusCode: 429, body: '{"error":"monthly_limit_reached"}' }), /monthly_limit_reached/);
+});
+
+function useTrendsApi(t, { usage = null, cache = {} } = {}) {
+  const previous = process.env.TRENDS_API_KEY;
+  process.env.TRENDS_API_KEY = 'test-trends-key';
+  const writes = {};
+  resetTrendsApiMemory();
+  setStoreAdapter({
+    readJson: async (key, fallback) => key === 'source-cache' ? cache : key === 'trends-api-usage' ? (writes[key] || usage) : fallback,
+    writeJson: async (key, value) => { writes[key] = value; }
+  });
+  t.after(() => {
+    setStoreAdapter(null);
+    resetTrendsApiMemory();
+    if (previous === undefined) delete process.env.TRENDS_API_KEY;
+    else process.env.TRENDS_API_KEY = previous;
+  });
+  return writes;
+}
+
+test('Reddit uses the shared Trends API key, records usage and reuses the board instead of calling again', async (t) => {
+  const writes = useTrendsApi(t);
+  let calls = 0;
+  t.mock.method(global, 'fetch', async (url, options) => {
+    calls += 1;
+    assert.equal(url, 'https://api.trendsapi.ai/api');
+    assert.equal(options.headers.Authorization, 'Bearer test-trends-key');
+    assert.deepEqual(JSON.parse(options.body), { mode: 'get_top_trends', type: 'Reddit Hot Posts', limit: 10 });
+    return Response.json(hotPosts);
+  });
+  const [first, second] = await Promise.all([fetchRedditTrends(), fetchRedditTrends()]);
+  assert.equal(first.length, 2);
+  assert.equal(second[0].capturedAt, first[0].capturedAt);
+  await fetchRedditTrends();
+  assert.equal(calls, 1);
+  assert.equal(writes['trends-api-usage'].used, 1);
+  assert.equal(JSON.stringify(writes).includes('test-trends-key'), false);
+});
+
+test('Trends API calls stop at the local monthly budget, before any request is made', async (t) => {
+  useTrendsApi(t, { usage: { month: new Date().toISOString().slice(0, 7), used: 90, calls: [] } });
+  t.mock.method(global, 'fetch', async () => { throw new Error('should not be called'); });
+  await assert.rejects(fetchRedditTrends(), /本地预算已用 90\/90/);
 });
 
 test('TikTok accepts the new API format and rejects empty or failed responses', () => {
@@ -29,14 +81,6 @@ test('TikTok accepts the new API format and rejects empty or failed responses', 
   assert.equal(rows[0].rankIndex, 1);
   assert.throws(() => parseCreativeCenterHashtags({ BaseResp: { StatusCode: 1 }, items: rows }));
   assert.throws(() => parseCreativeCenterHashtags({ BaseResp: { StatusCode: 0 }, items: [] }));
-});
-
-test('Reddit falls back to the public daily top feed and reports its actual ranking', async (t) => {
-  t.mock.method(global, 'fetch', async (url) => String(url).includes('/r/popular/')
-    ? new Response('Blocked', { status: 403 }) : new Response(feed));
-  const items = await fetchRedditTrends();
-  assert.equal(items.length, 1);
-  assert.match(items[0].sourceMessage, /r\/all\/top \(day\)/);
 });
 
 test('TikTok uses the new request fields and throws on failure instead of returning samples', async (t) => {
@@ -51,7 +95,6 @@ test('TikTok uses the new request fields and throws on failure instead of return
   assert.equal(items[0].heat, 55);
   global.fetch = async () => new Response('Unavailable', { status: 503 });
   await assert.rejects(fetchTikTokTrends(), /503/);
-  await assert.rejects(fetchRedditTrends(), /unavailable/);
 });
 
 test('Transport fallback preserves JSON body and authorization without shell interpolation', async (t) => {
@@ -125,4 +168,20 @@ test('TikTok stops on a server repeating the same page instead of looping indefi
   });
   await assert.rejects(fetchTikTokTrends(), /分页/);
   assert.equal(requests, 2);
+});
+
+test('A Trends API board the provider stopped updating is rejected, so the last good chart stays', async (t) => {
+  const writes = useTrendsApi(t);
+  t.mock.method(global, 'fetch', async () => Response.json({ ...hotPosts, as_of_ts: '2026-10-27T20:01:34Z' }));
+  await assert.rejects(fetchRedditTrends(), /数据源停在 2026-10-27/);
+  assert.equal(writes['trends-api-usage'].used, 1);
+});
+
+test('A stale board is not requested again within its refresh interval', async (t) => {
+  useTrendsApi(t);
+  let calls = 0;
+  t.mock.method(global, 'fetch', async () => { calls += 1; return Response.json({ ...hotPosts, as_of_ts: '2026-10-27T20:01:34Z' }); });
+  await assert.rejects(fetchRedditTrends(), /数据源停在/);
+  await assert.rejects(fetchRedditTrends(), /数据源停在/);
+  assert.equal(calls, 1);
 });

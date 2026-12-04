@@ -124,13 +124,17 @@ function bindEvents() {
     render();
   });
 
+  let searchTimer = null;
   els.searchInput.addEventListener('input', (event) => {
     state.query = event.target.value.trim().toLowerCase();
-    render();
+    // Re-rendering hundreds of cards on every keystroke is the main input lag; wait for a pause.
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(render, 150);
   });
 
   els.refreshButton.addEventListener('click', async () => {
-    await loadTrends({ refresh: true });
+    // Same flow as the source panel: start a background refresh, follow progress, then reload.
+    await manualRefreshSources();
   });
 
   els.sourceRefreshButton?.addEventListener('click', async () => {
@@ -231,19 +235,16 @@ async function loadManualLinks() {
   renderBasket();
 }
 
-async function loadTrends({ refresh = false, wait = false, throwOnError = false } = {}) {
+async function loadTrends({ throwOnError = false } = {}) {
   setLoading(true);
   try {
-    const endpoint = refresh ? `/api/refresh${wait ? '?wait=1' : ''}` : '/api/trends';
-    const response = await fetch(endpoint, {
-      method: refresh ? 'POST' : 'GET'
-    });
+    const response = await fetch('/api/trends');
 
     if (!response.ok) {
       throw new Error('热点数据加载失败');
     }
 
-    state.snapshot = await response.json();
+    state.snapshot = hydrateSnapshot(await response.json());
     pruneUsedSelections();
     renderPlatformTabs();
     hydrateCategories();
@@ -254,6 +255,27 @@ async function loadTrends({ refresh = false, wait = false, throwOnError = false 
   } finally {
     setLoading(false);
   }
+}
+
+// /api/trends sends cluster sources as item ids; rebuild the objects and lookup maps once per load.
+function hydrateSnapshot(snapshot) {
+  const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+  const itemsById = new Map(items.map((item) => [item.id, item]));
+  const clusters = (snapshot?.clusters || []).map((cluster) => {
+    const sources = Array.isArray(cluster.sources)
+      ? cluster.sources
+      : (cluster.sourceIds || []).map((id) => itemsById.get(id)).filter(Boolean);
+    return { ...cluster, sources, searchText: searchableCluster({ ...cluster, sources }) };
+  });
+  const connectorsById = new Map((snapshot?.connectors || []).map((connector) => [connector.id, connector]));
+  Object.defineProperties(snapshot, {
+    itemsById: { value: itemsById, enumerable: false },
+    clustersById: { value: new Map(clusters.map((cluster) => [cluster.id, cluster])), enumerable: false },
+    connectorsById: { value: connectorsById, enumerable: false }
+  });
+  snapshot.clusters = clusters;
+  snapshot.items = items;
+  return snapshot;
 }
 
 async function ensureAdmin() {
@@ -419,6 +441,7 @@ async function manualRefreshSources() {
   setSourceRefreshProgress(0);
   setSourceRefreshStatus('正在尝试拉取数据源...');
   setButtonBusy(els.sourceRefreshButton, true);
+  setButtonBusy(els.refreshButton, true);
 
   try {
     const response = await fetch('/api/refresh', { method: 'POST' });
@@ -429,6 +452,7 @@ async function manualRefreshSources() {
     setSourceRefreshStatus(error.message || '拉取失败，请稍后再试');
   } finally {
     setButtonBusy(els.sourceRefreshButton, false);
+    setButtonBusy(els.refreshButton, false);
   }
 }
 
@@ -779,7 +803,7 @@ function filteredClusters() {
     const contentTypeMatch =
       state.contentType === 'all' || cluster.sources.some((source) => contentTypeFor(source) === state.contentType);
     const categoryMatch = state.category === 'all' || cluster.category === state.category;
-    const queryMatch = !state.query || searchableCluster(cluster).includes(state.query);
+    const queryMatch = !state.query || (cluster.searchText || searchableCluster(cluster)).includes(state.query);
     return platformMatch && groupMatch && contentTypeMatch && categoryMatch && queryMatch;
   });
 }
@@ -989,8 +1013,8 @@ function renderBasket() {
 }
 
 function selectedItems() {
-  const clusters = new Map((state.snapshot?.clusters || []).map((cluster) => [cluster.id, cluster]));
-  const sources = new Map((state.snapshot?.items || []).map((item) => [item.id, item]));
+  const clusters = state.snapshot?.clustersById || new Map((state.snapshot?.clusters || []).map((cluster) => [cluster.id, cluster]));
+  const sources = state.snapshot?.itemsById || new Map((state.snapshot?.items || []).map((item) => [item.id, item]));
   const manuals = new Map(state.manualLinks.map((item) => [item.id, item]));
 
   return [...state.selectedIds]
@@ -1025,9 +1049,9 @@ function selectedItemIds() {
 }
 
 function usedMatchById(id) {
-  const cluster = (state.snapshot?.clusters || []).find((item) => item.id === id);
+  const cluster = state.snapshot?.clustersById?.get(id);
   if (cluster) return usedDailyMatch(cluster);
-  const source = (state.snapshot?.items || []).find((item) => item.id === id);
+  const source = state.snapshot?.itemsById?.get(id);
   if (source) return usedDailyMatch(source);
   const manual = state.manualLinks.find((item) => item.id === id);
   if (manual) return usedDailyMatch(manual);
@@ -1254,8 +1278,13 @@ function searchableItem(item) {
     .toLowerCase();
 }
 
+function connectorFor(platform) {
+  return state.snapshot?.connectorsById?.get(platform)
+    || (state.snapshot?.connectors || []).find((item) => item.id === platform);
+}
+
 function platformLabel(platform) {
-  const connector = (state.snapshot?.connectors || []).find((item) => item.id === platform);
+  const connector = connectorFor(platform);
   if (connector?.label) return connector.label;
 
   return (
@@ -1283,12 +1312,12 @@ function platformLabel(platform) {
 }
 
 function platformGroupFor(platform) {
-  const connector = (state.snapshot?.connectors || []).find((item) => item.id === platform);
+  const connector = connectorFor(platform);
   return connector?.group || 'all';
 }
 
 function contentTypeFor(item) {
-  const type = (state.snapshot?.connectors || []).find((connector) => connector.id === item.platform)?.type;
+  const type = connectorFor(item.platform)?.type;
   if (type === 'video' || type === 'short-video' || type === 'film-tv') return 'video';
   if (type === 'ai-news') return 'news';
   if (type === 'gaming-news' || type === 'gaming-industry') return 'news';

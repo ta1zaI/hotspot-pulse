@@ -1,14 +1,59 @@
 const { createTrend } = require('./shared');
 const { requestJson } = require('./request');
+const { boardRows, boardTrend, loadBoard } = require('./trendsApi');
 
+const TRENDS_API_TYPE = 'TikTok Trending Hashtags';
+
+// Order: a logged-in Creative Center session gives the full 7-day chart; without one (or when it
+// expires) the Trends API daily hashtag board is used and labelled as such. The 3-row public
+// preview is never published as a chart.
 async function fetchTikTokTrends({ region = 'global' } = {}) {
-  const source = (process.env.TIKTOK_SOURCE || 'creative-center').toLowerCase();
+  const source = (process.env.TIKTOK_SOURCE || 'auto').toLowerCase();
 
   if (source === 'custom-json' || process.env.TIKTOK_TRENDS_URL) {
     return fetchCustomTikTokSource(region);
   }
+  if (source === 'trends-api') return fetchTrendsApiHashtags(region);
 
-  return fetchCreativeCenter(region);
+  const hasSession = Boolean(String(process.env.TIKTOK_COOKIE || '').trim());
+  const canFallBack = source !== 'creative-center' && Boolean(String(process.env.TRENDS_API_KEY || '').trim());
+  if (!hasSession && canFallBack) return fetchTrendsApiHashtags(region);
+
+  try {
+    return await fetchCreativeCenter(region);
+  } catch (error) {
+    if (!canFallBack) throw error;
+    try {
+      return await fetchTrendsApiHashtags(region);
+    } catch (fallbackError) {
+      throw new Error(`${error.message} | 备用 ${fallbackError.message}`);
+    }
+  }
+}
+
+async function fetchTrendsApiHashtags(region) {
+  const country = (process.env.TIKTOK_CREATIVE_CENTER_COUNTRY || 'US').toUpperCase();
+  const limit = Math.min(100, Math.max(10, Math.round(Number(process.env.TIKTOK_TRENDS_API_LIMIT || 20) / 10) * 10));
+  const hours = Math.max(1, Number(process.env.TIKTOK_TRENDS_API_REFRESH_HOURS || 48));
+  return loadBoard({
+    platform: 'tiktok', type: TRENDS_API_TYPE, limit, region: country, maxAgeMs: hours * 60 * 60 * 1000,
+    label: 'TikTok 标签榜', extraBody: { country },
+    toItems: (payload) => parseTrendsApiHashtags(payload, { country })
+  });
+}
+
+function parseTrendsApiHashtags(payload, { country = 'US' } = {}) {
+  const { rows, sourceUpdatedAt } = boardRows(payload, { type: TRENDS_API_TYPE, label: 'TikTok ' });
+  return rows.map(({ rank, title }) => {
+    const tag = title.replace(/^#/, '').trim();
+    return boardTrend({
+      platform: 'tiktok', title: `#${tag}`, rank, region: country, type: TRENDS_API_TYPE, sourceUpdatedAt,
+      url: `https://www.tiktok.com/tag/${encodeURIComponent(tag)}`,
+      category: inferCategory(tag), tags: ['tiktok', 'hashtag'],
+      summary: `TikTok ${country} 每日热门标签（Trends API；非 Creative Center 7 天榜）`,
+      note: `, country ${country}; daily board, not the Creative Center 7-day chart`
+    });
+  });
 }
 
 async function fetchCreativeCenter(region) {
@@ -185,5 +230,6 @@ function formatFetchError(error) {
 
 module.exports = {
   fetchTikTokTrends,
-  parseCreativeCenterHashtags
+  parseCreativeCenterHashtags,
+  parseTrendsApiHashtags
 };

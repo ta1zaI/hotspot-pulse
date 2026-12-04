@@ -1,3 +1,4 @@
+const { execFile } = require('child_process');
 const { createTrend, fetchJsonWithPowerShell, fetchWithTimeout } = require('./shared');
 
 async function fetchXTrends({ region = 'global' } = {}) {
@@ -57,60 +58,85 @@ async function fetchXTrends({ region = 'global' } = {}) {
   }
 }
 
+const BROWSER_HEADERS = {
+  Accept: 'text/html,application/xhtml+xml',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'
+};
+
+// Free X trend pages, tried in order. Trends24 sits behind a Cloudflare check that rejects Node's
+// TLS fingerprint (HTTP 403) but accepts curl, so each page is fetched with fetch, then curl.
+// When every page fails the error goes to the collector, which keeps the last good chart instead
+// of showing sample rows.
 async function fetchTrends24(region) {
-  const slug = process.env.X_TRENDS24_REGION || 'united-states';
-  const endpoint = `https://trends24.in/${slug}/`;
+  const slug = (process.env.X_TRENDS24_REGION || 'united-states').replace(/[^a-z0-9-]/gi, '') || 'united-states';
+  const pages = [
+    { name: 'trends24.in', url: `https://trends24.in/${slug}/`, parse: parseTrends24 },
+    { name: 'getdaytrends.com', url: `https://getdaytrends.com/${slug}/`, parse: parseGetDayTrends }
+  ];
+  const errors = [];
 
+  for (const page of pages) {
+    try {
+      const html = await fetchTrendPage(page.url);
+      const trends = page.parse(html);
+      if (!trends.length) throw new Error('page loaded, but no trend rows were found');
+      return trends.slice(0, 30).map((item, index) =>
+        createTrend({
+          platform: 'x',
+          title: item.title,
+          rank: index + 1,
+          heat: item.heat,
+          url: item.url,
+          region: slug || region,
+          category: inferCategory(item.title),
+          tags: ['x', page.name],
+          summary: `X trend collected from the public ${page.name} page.`,
+          sourceType: 'public-page',
+          sourceMessage: `Free public trend source: ${page.name}/${slug}.`
+        })
+      );
+    } catch (error) {
+      errors.push(`${page.name}: ${formatFetchError(error)}`);
+    }
+  }
+
+  throw new Error(`X trend pages unavailable: ${errors.join(' | ')}`);
+}
+
+async function fetchTrendPage(url) {
   try {
-    const response = await fetchTrends24Page(endpoint);
-
-    if (!response.ok) {
-      throw new Error(`Trends24 request failed with ${response.status}`);
-    }
-
-    const html = await response.text();
-    const trends = parseTrends24(html);
-
-    if (!trends.length) {
-      throw new Error('Trends24 page loaded, but no trend rows were found.');
-    }
-
-    return trends.slice(0, 30).map((item, index) =>
-      createTrend({
-        platform: 'x',
-        title: item.title,
-        rank: index + 1,
-        heat: item.heat,
-        url: item.url,
-        region: slug || region,
-        category: inferCategory(item.title),
-        tags: ['x', 'trends24'],
-        summary: 'X trend collected from the public Trends24 page.',
-        sourceType: 'public-page',
-        sourceMessage: `Free public trend source: trends24.in/${slug}.`
-      })
-    );
+    const response = await fetchWithTimeout(url, { headers: BROWSER_HEADERS }, 15000);
+    if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { httpStatus: response.status });
+    return await response.text();
   } catch (error) {
-    return sampleXTrends(region, `Trends24 fallback: ${formatFetchError(error)}`, 'sample-fallback');
+    // Only a refused or failed transport is retried with curl; an empty page is handled by the parser.
+    if (process.env.X_CURL_FALLBACK === '0') throw error;
+    try {
+      return await requestWithCurl(url, BROWSER_HEADERS, 20000);
+    } catch (curlError) {
+      throw new Error(`${error.message}; curl: ${curlError.message}`);
+    }
   }
 }
 
-async function fetchTrends24Page(endpoint) {
-  const headers = {
-    Accept: 'text/html,application/xhtml+xml',
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'
-  };
-
-  try {
-    return await fetchWithTimeout(endpoint, { headers }, 15000);
-  } catch (error) {
-    if (process.platform !== 'win32') {
-      throw error;
-    }
-
-    return fetchJsonWithPowerShell(endpoint, headers);
+function parseGetDayTrends(html) {
+  const table = String(html).match(/<table[^>]*class="[^"]*\branking\b[^"]*"[^>]*>([\s\S]*?)<\/table>/);
+  if (!table) return [];
+  const rows = [];
+  const rowPattern = /<th[^>]*class="pos"[^>]*>\s*\d+\s*<\/th>\s*<td[^>]*class="main"[^>]*>\s*<a[^>]*>([\s\S]*?)<\/a>([\s\S]*?)<\/td>/g;
+  let match;
+  while ((match = rowPattern.exec(table[1])) !== null) {
+    const title = decodeHtml(stripTags(match[1])).trim();
+    if (!title) continue;
+    const count = match[2].match(/([\d.]+)\s*([KM]?)\s*tweets/i);
+    rows.push({
+      title,
+      url: `https://x.com/search?q=${encodeURIComponent(title)}`,
+      heat: count ? Math.round(Number(count[1]) * ({ K: 1e3, M: 1e6 }[count[2].toUpperCase()] || 1)) : null
+    });
   }
+  return rows;
 }
 
 function parseTrends24(html) {
@@ -118,7 +144,7 @@ function parseTrends24(html) {
   if (!latestList) return [];
 
   const rows = [];
-  const linkPattern = /<a\s+href="([^"]+)"[^>]*class=trend-link[^>]*>([\s\S]*?)<\/a>[\s\S]*?<span class=tweet-count[^>]*data-count="([^"]*)"/g;
+  const linkPattern = /<a\s+href="([^"]+)"[^>]*class=trend-link[^>]*>([\s\S]*?)<\/a>[\s\S]*?<span class=tweet-count[^>]*data-count=(?:"([^"]*)"|([^\s>"]*))/g;
   let match;
 
   while ((match = linkPattern.exec(latestList[1])) !== null) {
@@ -128,11 +154,27 @@ function parseTrends24(html) {
     rows.push({
       title,
       url: normalizeXSearchUrl(decodeHtml(match[1])),
-      heat: parseHeat(match[3])
+      heat: parseHeat(match[3] ?? match[4])
     });
   }
 
   return rows;
+}
+
+function requestWithCurl(url, headers, timeoutMs) {
+  const args = ['--location', '--silent', '--show-error', '--compressed', '--max-time', String(Math.ceil(timeoutMs / 1000)),
+    '--write-out', '\n%{http_code}'];
+  for (const [name, value] of Object.entries(headers)) args.push('--header', `${name}: ${value}`);
+  args.push(url);
+  return new Promise((resolve, reject) => {
+    execFile('curl', args, { timeout: timeoutMs + 2000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      if (error) return reject(new Error((stderr || error.message).trim()));
+      const split = stdout.lastIndexOf('\n');
+      const status = Number(stdout.slice(split + 1));
+      if (status < 200 || status >= 300) return reject(new Error(`HTTP ${status}`));
+      resolve(stdout.slice(0, split));
+    });
+  });
 }
 
 function normalizeXSearchUrl(url) {
@@ -234,5 +276,7 @@ function formatFetchError(error) {
 }
 
 module.exports = {
-  fetchXTrends
+  fetchXTrends,
+  parseTrends24,
+  parseGetDayTrends
 };

@@ -88,7 +88,95 @@ async function fetchNowPlayingCity(city) {
   return parseNowPlayingItems(html).map((item) => ({ ...item, city }));
 }
 
+// The douban TV page (movie.douban.com/tv/) is driven by the rexxar "recent_hot" API.
+// search_subjects now returns empty lists for several TV tags, so it is only a backup.
+const DOUBAN_TV_HOT_TYPES = [
+  ['tv', '综合'],
+  ['tv_domestic', '国产剧'],
+  ['tv_american', '欧美剧'],
+  ['tv_korean', '韩剧'],
+  ['tv_japanese', '日剧']
+];
+
 async function fetchDoubanTvTrends({ region = 'cn' } = {}) {
+  const errors = [];
+  try {
+    const items = await fetchDoubanTvRecentHot(region);
+    if (items.length) return items;
+    errors.push('recent_hot: no items');
+  } catch (error) {
+    errors.push(`recent_hot: ${error.message}`);
+  }
+
+  try {
+    const items = await fetchDoubanTvBySearchTags(region);
+    if (items.length) return items;
+    errors.push('search_subjects: no items');
+  } catch (error) {
+    errors.push(`search_subjects: ${error.message}`);
+  }
+
+  throw new Error(`豆瓣剧集所有入口均未返回条目（${errors.join('; ')}）`);
+}
+
+async function fetchDoubanTvRecentHot(region) {
+  const seen = new Set();
+  const items = [];
+  const failures = [];
+  // Fetch the categories together, then merge in the fixed order above.
+  const results = await Promise.allSettled(DOUBAN_TV_HOT_TYPES.map(([type]) => fetchDoubanJson(
+    `https://m.douban.com/rexxar/api/v2/subject/recent_hot/tv?start=0&limit=${type === 'tv' ? 20 : 6}&category=tv&type=${type}`,
+    'tv'
+  )));
+
+  for (const [index, [type, label]] of DOUBAN_TV_HOT_TYPES.entries()) {
+    const result = results[index];
+    if (result.status === 'rejected') {
+      failures.push(`${type}: ${result.reason?.message || result.reason}`);
+      continue;
+    }
+    for (const item of parseDoubanRecentHot(result.value, { region, label })) {
+      const key = item.subjectId || normalizeKey(item.title);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({ ...item, rank: items.length + 1 });
+      if (items.length >= 30) return items;
+    }
+  }
+
+  if (!items.length && failures.length) throw new Error(failures.join(' | '));
+  return items;
+}
+
+function parseDoubanRecentHot(payload, { region = 'cn', label = '综合' } = {}) {
+  const rows = Array.isArray(payload?.items) ? payload.items : [];
+  return rows.flatMap((row, index) => {
+    const title = typeof row?.title === 'string' ? row.title.trim() : '';
+    const id = /^\d+$/.test(String(row?.id || '')) ? String(row.id) : '';
+    if (!title || !id) return [];
+    const rating = Number(row.rating?.value) || 0;
+    const trend = createTrend({
+      platform: 'douban_tv',
+      title,
+      rank: index + 1,
+      heat: rating ? Math.round(rating * 1000) : null,
+      url: `https://movie.douban.com/subject/${id}/`,
+      region,
+      category: 'entertainment',
+      tags: ['douban', 'tv', label],
+      summary: [
+        rating ? `豆瓣评分 ${rating}` : '暂无评分',
+        row.episodes_info || '',
+        row.card_subtitle ? String(row.card_subtitle).split(' / ').slice(0, 3).join(' / ') : ''
+      ].filter(Boolean).join(' · '),
+      sourceType: 'public-api',
+      sourceMessage: `豆瓣近期热门剧集（movie.douban.com/tv 同源 recent_hot 接口，${DOUBAN_TV_HOT_TYPES.length} 个分类合并）。`
+    });
+    return [{ ...trend, subjectId: id }];
+  });
+}
+
+async function fetchDoubanTvBySearchTags(region) {
   const tags = ['热门', '国产剧', '美剧', '韩剧', '日剧'];
   const seen = new Set();
   const items = [];
@@ -160,11 +248,13 @@ async function fetchDoubanJson(endpoint, type) {
     const response = await fetchWithTimeout(endpoint, { headers }, 15000);
 
     if (!response.ok) {
-      throw new Error(`Douban ${type} request failed with ${response.status}`);
+      throw Object.assign(new Error(`Douban ${type} request failed with ${response.status}`), { httpStatus: response.status });
     }
 
     return await response.json();
   } catch (error) {
+    // curl only helps when Node's network stack failed; an HTTP refusal would just be repeated.
+    if (error.httpStatus) throw error;
     return fetchDoubanJsonWithCurl(endpoint, headers, error);
   }
 }
@@ -308,5 +398,6 @@ function normalizeKey(value) {
 module.exports = {
   fetchDoubanMovieTrends,
   fetchDoubanNowPlayingTrends,
-  fetchDoubanTvTrends
+  fetchDoubanTvTrends,
+  parseDoubanRecentHot
 };

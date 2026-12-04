@@ -44,7 +44,9 @@ const CONNECTORS = [
   { ...PLATFORM_REGISTRY.douban_movie, run: fetchDoubanMovieTrends },
   { ...PLATFORM_REGISTRY.douban_tv, run: fetchDoubanTvTrends },
   { ...PLATFORM_REGISTRY.x, run: fetchXTrends },
-  { ...PLATFORM_REGISTRY.reddit, run: fetchRedditTrends },
+  // Reddit is off: public RSS ended on 2026-11-13 and the Trends API Reddit boards stopped
+  // updating (last snapshot 2026-10-27). Set REDDIT_ENABLED=1 to bring it back.
+  ...(process.env.REDDIT_ENABLED === '1' ? [{ ...PLATFORM_REGISTRY.reddit, run: fetchRedditTrends }] : []),
   { ...PLATFORM_REGISTRY.tiktok, run: fetchTikTokTrends }
 ];
 
@@ -72,10 +74,15 @@ async function collectTrends({ region = 'global', onProgress = null } = {}) {
       });
 
       try {
+        const rows = await connector.run({ region: connector.id === 'weibo' ? 'cn' : region });
+        // An empty chart is a failed refresh, not a valid result: keep the last good data instead.
+        if (!Array.isArray(rows) || !rows.length) {
+          throw new Error(`${connector.label} 本次未返回任何条目`);
+        }
         const result = {
           status: 'fulfilled',
           connector,
-          items: await connector.run({ region: connector.id === 'weibo' ? 'cn' : region })
+          items: rows
         };
         completed += 1;
         onProgress?.({
@@ -122,11 +129,23 @@ async function collectTrends({ region = 'global', onProgress = null } = {}) {
   for (const result of settled) {
     if (result.status === 'fulfilled') {
       const enrichedItems = result.items.map(enrichTrendItem);
+      const liveItems = enrichedItems.filter(isSuccessfulItem);
+      const cachedItems = cachedItemsForConnector(sourceCache, result.connector.id);
+      if (!liveItems.length && cachedItems) {
+        // Sample rows (e.g. sample-fallback) must not replace the last real chart.
+        items.push(...cachedItems);
+        connectorStatuses.push(toCachedConnectorStatus(
+          result.connector,
+          cachedItems,
+          enrichedItems[0]?.sourceMessage || 'source returned sample rows only'
+        ));
+        continue;
+      }
       items.push(...enrichedItems);
-      if (enrichedItems.length) {
+      if (liveItems.length) {
         sourceCache[result.connector.id] = {
           updatedAt: new Date().toISOString(),
-          items: enrichedItems
+          items: liveItems
         };
       }
       connectorStatuses.push(toConnectorStatus(result.connector, enrichedItems));
