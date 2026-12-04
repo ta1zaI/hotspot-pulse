@@ -224,13 +224,15 @@ test('RSS keeps CDATA titles as text (yystv regression) and strips HTML from des
   assert.deepEqual(atom, [{ title: 'Atom 标题', link: 'https://e.com/a', description: '' }]);
 });
 
-test('TikTok uses the logged-in chart first and falls back to the Trends API daily board, labelled as such', async (t) => {
+test('TikTok publishes the Trends API daily board by default and only asks Creative Center on request', async (t) => {
   withEnv(t, { TIKTOK_COOKIE: 'sessionid=expired-test', TRENDS_API_KEY: 'k', TIKTOK_SOURCE: undefined, TIKTOK_TRENDS_URL: undefined, TIKTOK_CREATIVE_CENTER_COUNTRY: 'US' });
   resetTrendsApiMemory();
   setStoreAdapter({ readJson: async (key, fallback) => (key === 'source-cache' ? {} : fallback), writeJson: async () => {} });
   t.after(() => { setStoreAdapter(null); resetTrendsApiMemory(); });
   const bodies = [];
+  const calls = [];
   t.mock.method(global, 'fetch', async (url, options) => {
+    calls.push(String(url));
     if (String(url).includes('ads.tiktok.com')) {
       return Response.json({ BaseResp: { StatusCode: 0 }, items: [{ hashtagName: 'preview' }], pagination: { hasMore: false } });
     }
@@ -243,10 +245,19 @@ test('TikTok uses the logged-in chart first and falls back to the Trends API dai
   assert.match(items[0].sourceMessage, /daily board, not the Creative Center 7-day chart/);
   assert.deepEqual(bodies[0], { mode: 'get_top_trends', type: 'TikTok Trending Hashtags', limit: 20, country: 'US' });
   assert.equal(JSON.stringify(items).includes('expired-test'), false);
+  // An expired session must not cost a doomed request on every collection run.
+  assert.equal(calls.some((url) => url.includes('ads.tiktok.com')), false);
 
   process.env.TIKTOK_SOURCE = 'creative-center';
   await assert.rejects(fetchTikTokTrends(), /TIKTOK_COOKIE/);
   assert.throws(() => parseTrendsApiHashtags({ type: 'TikTok Trending Searches', data: [[1, 'x']] }), /错误的榜单类型/);
+
+  // auto keeps the daily board first, so a stale cookie cannot block collection.
+  process.env.TIKTOK_SOURCE = 'auto';
+  resetTrendsApiMemory();
+  calls.length = 0;
+  assert.equal((await fetchTikTokTrends())[0].title, '#christmas');
+  assert.equal(calls.some((url) => url.includes('ads.tiktok.com')), false);
 });
 
 const { fetchXTrends, parseTrends24, parseGetDayTrends } = require('../src/connectors/x');

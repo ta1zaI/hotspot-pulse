@@ -84,6 +84,7 @@ test('TikTok accepts the new API format and rejects empty or failed responses', 
 });
 
 test('TikTok uses the new request fields and throws on failure instead of returning samples', async (t) => {
+  pinEnv(t, { TIKTOK_SOURCE: 'creative-center', TIKTOK_COOKIE: undefined });
   t.mock.method(global, 'fetch', async (url, options) => {
     assert.match(url, /KnowledgeAPI\/GetHashtagList$/);
     assert.equal(options.method, 'POST');
@@ -116,13 +117,24 @@ test('Transport fallback preserves JSON body and authorization without shell int
   } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
-function useTikTokTestSession(t) {
-  const previous = process.env.TIKTOK_COOKIE;
-  process.env.TIKTOK_COOKIE = 'sessionid=test-session-only';
+function pinEnv(t, values) {
+  const previous = {};
+  for (const [key, value] of Object.entries(values)) {
+    previous[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   t.after(() => {
-    if (previous === undefined) delete process.env.TIKTOK_COOKIE;
-    else process.env.TIKTOK_COOKIE = previous;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
+}
+
+// These tests cover the Creative Center paging logic, which is no longer the default source.
+function useTikTokTestSession(t) {
+  pinEnv(t, { TIKTOK_COOKIE: 'sessionid=test-session-only', TIKTOK_SOURCE: 'creative-center' });
 }
 
 test('TikTok sends the configured session, follows pagination, and returns more than 30 rows without leaking cookies', async (t) => {

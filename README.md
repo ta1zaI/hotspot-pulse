@@ -20,7 +20,7 @@ http://localhost:4173
 
 - X：默认使用免费的 Trends24 公开趋势页，不调用付费 X API；如果以后要用官方接口，设置 `X_SOURCE=api` 并配置 `X_BEARER_TOKEN`。
 - 微博：默认 `WEIBO_SOURCE=official-first`，优先使用微博官方热搜页和 `WEIBO_COOKIE`，失败时回退到免费公开 JSON 源 `api.52vmy.cn`。如果只想用官方页，可设置 `WEIBO_SOURCE=official`。
-- TikTok：默认解析 TikTok Creative Center 的公开 hashtag 趋势页；如果以后要接数据商或自己的采集器，可设置 `TIKTOK_SOURCE=custom-json` 和 `TIKTOK_TRENDS_URL`。
+- TikTok：默认 `TIKTOK_SOURCE=trends-api`，发布 Trends API 的每日热门标签榜（页面上会注明不是 Creative Center 的 7 天榜）。Creative Center 未登录只给 3 条预览，且登录态会过期，因此不设为默认；要强制用 7 天榜可设 `TIKTOK_SOURCE=creative-center` 并填 `TIKTOK_COOKIE`。要接数据商或自己的采集器，设 `TIKTOK_SOURCE=custom-json` 和 `TIKTOK_TRENDS_URL`。
 
 服务启动后会自动生成一次热点快照，并按 `REFRESH_INTERVAL_MINUTES` 设置的分钟数自动刷新。默认 30 分钟。
 

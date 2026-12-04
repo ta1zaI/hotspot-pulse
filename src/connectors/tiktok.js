@@ -4,31 +4,37 @@ const { boardRows, boardTrend, loadBoard } = require('./trendsApi');
 
 const TRENDS_API_TYPE = 'TikTok Trending Hashtags';
 
-// Order: a logged-in Creative Center session gives the full 7-day chart; without one (or when it
-// expires) the Trends API daily hashtag board is used and labelled as such. The 3-row public
-// preview is never published as a chart.
+// A logged-in Creative Center session gives the full 7-day chart, but that session expires and the
+// public endpoint then returns a 3-row preview. The Trends API daily hashtag board is the chart we
+// actually publish, so it goes first and Creative Center is only used when no key is configured
+// (or when explicitly requested). The preview is never published as a chart.
 async function fetchTikTokTrends({ region = 'global' } = {}) {
-  const source = (process.env.TIKTOK_SOURCE || 'auto').toLowerCase();
+  const source = (process.env.TIKTOK_SOURCE || 'trends-api').toLowerCase();
 
   if (source === 'custom-json' || process.env.TIKTOK_TRENDS_URL) {
     return fetchCustomTikTokSource(region);
   }
-  if (source === 'trends-api') return fetchTrendsApiHashtags(region);
+  if (source === 'trends-api' || source === 'daily') return fetchTrendsApiHashtags(region);
+  if (source === 'creative-center') return fetchCreativeCenter(region);
 
+  const hasKey = Boolean(String(process.env.TRENDS_API_KEY || '').trim());
   const hasSession = Boolean(String(process.env.TIKTOK_COOKIE || '').trim());
-  const canFallBack = source !== 'creative-center' && Boolean(String(process.env.TRENDS_API_KEY || '').trim());
-  if (!hasSession && canFallBack) return fetchTrendsApiHashtags(region);
-
-  try {
-    return await fetchCreativeCenter(region);
-  } catch (error) {
-    if (!canFallBack) throw error;
+  const attempts = [
+    ...(hasKey ? [fetchTrendsApiHashtags] : []),
+    ...(hasSession ? [fetchCreativeCenter] : [])
+  ];
+  if (!attempts.length) {
+    throw new Error('TikTok 需要 TRENDS_API_KEY（每日标签榜）或 TIKTOK_COOKIE（Creative Center 7 天榜），两者都未配置。');
+  }
+  const errors = [];
+  for (const attempt of attempts) {
     try {
-      return await fetchTrendsApiHashtags(region);
-    } catch (fallbackError) {
-      throw new Error(`${error.message} | 备用 ${fallbackError.message}`);
+      return await attempt(region);
+    } catch (error) {
+      errors.push(error.message);
     }
   }
+  throw new Error(errors.join(' | '));
 }
 
 async function fetchTrendsApiHashtags(region) {
