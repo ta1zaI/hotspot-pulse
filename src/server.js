@@ -36,6 +36,8 @@ const REFRESH_INTERVAL_MINUTES = Number(process.env.REFRESH_INTERVAL_MINUTES || 
 const DAILY_HISTORY_RETENTION_DAYS = Number(process.env.DAILY_HISTORY_RETENTION_DAYS || 365);
 const FEISHU_PUSH_TIMEOUT_MS = Number(process.env.FEISHU_PUSH_TIMEOUT_MS || 15000);
 const PUBLIC_DIR = path.join(process.cwd(), 'public');
+// Browsers and the CDN may reuse /api/trends for a minute; the snapshot only changes every 30.
+const PUBLIC_TRENDS_CACHE = process.env.PUBLIC_TRENDS_CACHE || 'public, max-age=60, stale-while-revalidate=300';
 const ADMIN_COOKIE = 'hp_admin';
 const ADMIN_SESSION_HOURS = 12;
 let refreshPromise = null;
@@ -442,7 +444,9 @@ async function sendPublicTrends(req, res) {
 function writeTrends(req, res, cache) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-cache',
+    // Cloudflare answers a conditional request with a full 200, so a short shared cache saves the
+    // transfer where a 304 cannot. The admin refresh asks for a cache-busted URL afterwards.
+    'Cache-Control': PUBLIC_TRENDS_CACHE,
     ETag: cache.etag,
     Vary: 'Accept-Encoding'
   };

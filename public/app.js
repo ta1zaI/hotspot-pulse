@@ -235,10 +235,11 @@ async function loadManualLinks() {
   renderBasket();
 }
 
-async function loadTrends({ throwOnError = false } = {}) {
+async function loadTrends({ throwOnError = false, fresh = false } = {}) {
   setLoading(true);
   try {
-    const response = await fetch('/api/trends');
+    // The response is cached for a short while at the edge; a refresh must not read the old copy.
+    const response = await fetch(fresh ? `/api/trends?v=${Date.now()}` : '/api/trends');
 
     if (!response.ok) {
       throw new Error('热点数据加载失败');
@@ -1213,7 +1214,7 @@ async function pollRefreshStatus() {
     if (status.phase === 'completed') {
       setSourceRefreshProgress(100);
       setSourceRefreshStatus(`已完成：${formatTime(status.completedAt || new Date().toISOString())}`);
-      await loadTrends();
+      await loadTrends({ fresh: true });
       return;
     }
 
