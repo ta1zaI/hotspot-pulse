@@ -1,14 +1,86 @@
 const { createTrend, fetchWithTimeout } = require('./shared');
 
-async function fetchGameresTrends({ region = 'cn' } = {}) {
-  const source = String(process.env.GAMERES_SOURCE || 'homepage-first').toLowerCase();
+// GameRes moved to a Nuxt app: the portal page no longer carries article links in HTML and the old
+// /newslistJson is gone. The portal itself reads /api/v1/portal/articles, so that is the primary
+// source; the homepage and the legacy JSON stay as backups.
+const DEFAULT_API_URL = 'https://www.gameres.com/api/v1/portal/articles';
 
-  if (source !== 'json') {
-    const homepageItems = await fetchGameresHomepage(region);
-    if (homepageItems.length) return homepageItems;
+async function fetchGameresTrends({ region = 'cn' } = {}) {
+  const source = String(process.env.GAMERES_SOURCE || 'api-first').toLowerCase();
+  const attempts = source === 'homepage-first'
+    ? [['api', () => fetchGameresApi(region)], ['homepage', () => fetchGameresHomepage(region)], ['json', () => fetchGameresJson(region)]]
+    : source === 'homepage'
+      ? [['homepage', () => fetchGameresHomepage(region)], ['api', () => fetchGameresApi(region)]]
+      : source === 'json'
+        ? [['json', () => fetchGameresJson(region)], ['api', () => fetchGameresApi(region)]]
+        : [['api', () => fetchGameresApi(region)], ['homepage', () => fetchGameresHomepage(region)], ['json', () => fetchGameresJson(region)]];
+
+  const errors = [];
+  for (const [name, run] of attempts) {
+    try {
+      const items = await run();
+      if (items.length) return items;
+      errors.push(`${name}: no items`);
+    } catch (error) {
+      errors.push(`${name}: ${error.message}`);
+    }
+  }
+  throw new Error(`GameRes failed: ${errors.join(' | ')}`);
+}
+
+async function fetchGameresApi(region) {
+  const endpoint = process.env.GAMERES_API_URL || DEFAULT_API_URL;
+  const response = await fetchWithTimeout(
+    endpoint,
+    { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' } },
+    15000
+  );
+  if (!response.ok) throw new Error(`portal articles failed with ${response.status}`);
+  return parseGameresPortalArticles(await response.json(), { region, endpoint });
+}
+
+function parseGameresPortalArticles(payload, { region = 'cn', limit = 20, endpoint = DEFAULT_API_URL } = {}) {
+  const rows = Array.isArray(payload?.data?.list) ? payload.data.list : [];
+  const seen = new Set();
+  const items = [];
+
+  for (const row of rows) {
+    const title = typeof row?.subject === 'string' ? cleanText(row.subject) : '';
+    const url = gameresArticleUrl(row);
+    if (!title || !url || seen.has(url)) continue;
+    seen.add(url);
+    items.push(createTrend({
+      platform: 'gameres',
+      title,
+      rank: items.length + 1,
+      // View counts stay out of the score, like the other domestic news lists.
+      heat: null,
+      url,
+      region,
+      category: 'gaming',
+      tags: ['gameres', 'game-industry', ...(Array.isArray(row.tags) ? row.tags.map((tag) => tag?.tname).filter(Boolean) : [])],
+      summary: cleanText(row.summary || ''),
+      sourceType: 'public-api',
+      sourceMessage: `GameRes portal articles API: ${endpoint}.`
+    }));
+    if (items.length >= limit) break;
   }
 
-  return fetchGameresJson(region);
+  if (!items.length) throw new Error('portal articles returned no rows');
+  return items;
+}
+
+// Internal articles use "/<id>.html"; outbound ones use "/wl?m=<hash>" and point at the original.
+function gameresArticleUrl(row) {
+  const internal = typeof row?.url === 'string' ? row.url : '';
+  const original = typeof row?.wailian === 'string' ? row.wailian : '';
+  const url = /^\/wl\?/.test(internal) ? (original || internal) : (internal || original);
+  try {
+    const parsed = new URL(url, 'https://www.gameres.com/');
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : '';
+  } catch {
+    return '';
+  }
 }
 
 async function fetchGameresHomepage(region) {
@@ -160,5 +232,6 @@ function articleIdFromUrl(url) {
 }
 
 module.exports = {
-  fetchGameresTrends
+  fetchGameresTrends,
+  parseGameresPortalArticles
 };

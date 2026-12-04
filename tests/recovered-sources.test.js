@@ -301,3 +301,38 @@ test('Public payload still carries heat and capture time, but not the heavy pros
   assert.equal(item.summary, undefined);
   assert.equal(item.sourceMessage, undefined);
 });
+
+const gameres = require('../src/connectors/gameres');
+
+test('GameRes reads the portal articles API, preferring the original link for outbound posts', async (t) => {
+  const payload = { code: 200, data: { next_cursor: 'x', list: [
+    { id: 1, subject: '内链文章', url: '/901203792.html', summary: '<p>摘要</p>', views: 442, tags: [{ tname: '产品动态' }] },
+    { id: 2, subject: '外链文章', url: '/wl?m=abc', wailian: 'https://mp.weixin.qq.com/s/abc', views: 3 },
+    { id: 3, subject: '   ', url: '/901203793.html' },
+    { id: 4, subject: '重复', url: '/901203792.html' },
+    { id: 5, subject: '坏链接', url: 'javascript:alert(1)' }
+  ] } };
+  const items = gameres.parseGameresPortalArticles(payload);
+  assert.deepEqual(items.map((item) => [item.rank, item.title]), [[1, '内链文章'], [2, '外链文章']]);
+  assert.equal(items[0].url, 'https://www.gameres.com/901203792.html');
+  assert.equal(items[1].url, 'https://mp.weixin.qq.com/s/abc');
+  assert.equal(items[0].summary, '摘要');
+  assert.equal(items[0].heat, null);
+  assert.ok(items[0].tags.includes('产品动态'));
+  assert.equal(items[0].sourceType, 'public-api');
+  assert.throws(() => gameres.parseGameresPortalArticles({ data: { list: [] } }), /no rows/);
+});
+
+test('GameRes falls back to the homepage parser when the portal API fails', async (t) => {
+  withEnv(t, { GAMERES_SOURCE: 'api-first', GAMERES_API_URL: undefined, GAMERES_HOME_URL: undefined });
+  const home = `<a href="/901203780.html">首页文章标题够长</a><a href="/901203781.html">另一篇首页文章</a>`;
+  t.mock.method(global, 'fetch', async (url) => String(url).includes('/api/v1/portal/articles')
+    ? new Response('{"detail":"Not Found"}', { status: 404 })
+    : new Response(home));
+  const items = await gameres.fetchGameresTrends();
+  assert.equal(items.length, 2);
+  assert.equal(items[0].sourceType, 'public-page');
+
+  global.fetch = async () => new Response('{"detail":"Not Found"}', { status: 404 });
+  await assert.rejects(gameres.fetchGameresTrends(), /GameRes failed: api: portal articles failed with 404/);
+});
